@@ -1,48 +1,145 @@
 name: Privileged Verify
+# Builds and synthesizes every PR. When the PR touches the CDK project, also runs a
+# CloudFormation change-set diff of the CDK app against the live stack.
+# `verify-result` is the single required check: it passes only if the build/synth
+# succeeded and, when the CDK project changed, the diff succeeded too.
+#
+# Security model:
+# - pull_request_target is used only so the privileged `diff` job can comment on
+#   the PR and receive credentials. It is allowed for this workflow file only, by
+#   an Actions event policy.
+# - PR code is only ever executed in `synth`, which has a read-only token, no
+#   environment, no secrets and no id-token permission.
+# - `diff` never checks out or executes PR code. It only reads the synthesized
+#   cloud assembly (templates + manifests) as data.
+# - Runs from trusted actors (Dependabot) are automatic; all others require
+#   approval through the `cdk-diff-approval` environment.
 on:
   pull_request_target:
     types:
       - opened
       - reopened
       - synchronize
-    paths:
-      - RandoSettingsManagerServiceCDK/**
 
-permissions:
-  contents: read
-  pull-requests: write
-  id-token: write
+permissions: {}
 
+# New pushes to a PR cancel that PR's stale runs, including runs awaiting approval.
+# Cross-PR serialization of change sets is handled by the job-level group on `diff`.
 concurrency:
   group: privileged-verify-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
-jobs:
-  diff:
-    runs-on: ubuntu-latest
-    environment:
-      name: Test
+env:
+  CDK_DIR: RandoSettingsManagerServiceCDK
 
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      cdk_changed: ${{ steps.changes.outputs.cdk_changed }}
+      trusted: ${{ steps.trust.outputs.trusted }}
     steps:
-      # This job is intentionally environment-gated so every privileged run
-      # requires explicit maintainer approval before any PR code is checked out.
+      - name: Detect CDK changes
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files" --jq '.[].filename' \
+              | grep -q "^$CDK_DIR/"; then
+            echo "cdk_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "cdk_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Determine trust
+        id: trust
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          # The PR author, the actor and the triggering actor must all be Dependabot so that
+          # a human pushing to, or re-running, a Dependabot PR does not skip approval.
+          if [ "$PR_AUTHOR" = "dependabot[bot]" ] && [ "$ACTOR" = "dependabot[bot]" ] \
+              && [ "$TRIGGERING_ACTOR" = "dependabot[bot]" ] && [ "$HEAD_REPO" = "$GITHUB_REPOSITORY" ]; then
+            echo "trusted=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "trusted=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  synth:
+    runs-on: ubuntu-latest
+    # Runs untrusted PR code: keep this job free of secrets, environments and write permissions.
+    permissions:
+      contents: read
+    steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           ref: refs/pull/${{ github.event.pull_request.number }}/merge
           persist-credentials: false
+          # Safe only because this job holds no secrets, credentials or write permissions.
+          allow-unsafe-pr-checkout: true
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
       - name: Setup Node
         uses: actions/setup-node@v7
       - name: Install CDK CLI
         run: npm install -g aws-cdk
-
-      # Build
+      # `cdk synth` compiles both projects on its own (the CDK app via `dotnet run`, the
+      # Lambda during asset bundling); the explicit build gives clearer, earlier failures.
       - name: Build
         run: dotnet build
+      - name: Synth
+        run: cdk synth
+        working-directory: ${{ env.CDK_DIR }}
+      - name: Upload cloud assembly
+        uses: actions/upload-artifact@v7
+        with:
+          name: cdk-out
+          path: ${{ env.CDK_DIR }}/cdk.out
+          if-no-files-found: error
 
-      # Diff
+  approve:
+    needs: plan
+    if: needs.plan.outputs.cdk_changed == 'true' && needs.plan.outputs.trusted != 'true'
+    runs-on: ubuntu-latest
+    permissions: {}
+    # Approval gate only; this environment holds no secrets.
+    environment:
+      name: cdk-diff-approval
+    steps:
+      - run: echo "Diff approved"
+
+  diff:
+    needs: [plan, synth, approve]
+    if: >-
+      !cancelled() &&
+      needs.plan.outputs.cdk_changed == 'true' &&
+      needs.synth.result == 'success' &&
+      (needs.approve.result == 'success' ||
+       (needs.approve.result == 'skipped' && needs.plan.outputs.trusted == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      id-token: write
+    environment:
+      name: Test
+    # Only one change set may be created at a time, across all PRs.
+    concurrency:
+      group: privileged-verify-changeset
+      cancel-in-progress: false
+      queue: max
+    steps:
+      # Do not check out or execute any PR code in this job: the assembly is read as data only.
+      - name: Download cloud assembly
+        uses: actions/download-artifact@v8
+        with:
+          name: cdk-out
+          path: cdk.out
       - name: Configure AWS
         # this action has immutable releases so we get a better security guarantee by pinning the minor version
         uses: aws-actions/configure-aws-credentials@v6.3.2
@@ -52,11 +149,37 @@ jobs:
           role-session-name: ${{ github.run_id }}
           role-duration-seconds: 1800
           mask-aws-account-id: true
-      - name: Synth
-        run: cdk synth
-        working-directory: RandoSettingsManagerServiceCDK
       - name: Diff
         uses: corymhall/cdk-diff-action@v2
         with:
           githubToken: ${{ secrets.GITHUB_TOKEN }}
-          cdkOutDir: RandoSettingsManagerServiceCDK/cdk.out
+          cdkOutDir: cdk.out
+
+  # The single required check. Always runs (unless the run was superseded) and passes only if:
+  # - build/synth succeeded, and
+  # - the CDK project is unchanged, or the diff succeeded (a rejected approval or a
+  #   failed/destructive diff skips or fails `diff`, which fails this job).
+  verify-synth-and-diff-result:
+    needs: [plan, synth, approve, diff]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check results
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+          CDK_CHANGED: ${{ needs.plan.outputs.cdk_changed }}
+          SYNTH_RESULT: ${{ needs.synth.result }}
+          APPROVE_RESULT: ${{ needs.approve.result }}
+          DIFF_RESULT: ${{ needs.diff.result }}
+        run: |
+          echo "plan=$PLAN_RESULT cdk_changed=$CDK_CHANGED synth=$SYNTH_RESULT approve=$APPROVE_RESULT diff=$DIFF_RESULT"
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "::error::Could not determine whether the CDK project changed"; exit 1
+          fi
+          if [ "$SYNTH_RESULT" != "success" ]; then
+            echo "::error::Build or synth failed"; exit 1
+          fi
+          if [ "$CDK_CHANGED" = "true" ] && [ "$DIFF_RESULT" != "success" ]; then
+            echo "::error::CDK diff did not succeed (approval rejected, or diff failed/found destructive changes)"; exit 1
+          fi
