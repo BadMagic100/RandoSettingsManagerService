@@ -142,7 +142,7 @@ jobs:
           path: cdk.out
       - name: Configure AWS
         # this action has immutable releases so we get a better security guarantee by pinning the minor version
-        uses: aws-actions/configure-aws-credentials@v6.3.2
+        uses: aws-actions/configure-aws-credentials@v6.3.3
         with:
           role-to-assume: ${{ secrets.CDK_DIFF_ONLY_ROLE }}
           aws-region: ${{ secrets.AWS_REGION }}
